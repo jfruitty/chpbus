@@ -124,17 +124,31 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     sendbutton.disabled = true;
 
-    fetch('/driversendtohr', {
+    const postSend = (force) => fetch('/driversendtohr', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
-      }
-    })
-      .then(response => {
+      },
+      body: JSON.stringify({ force })
+    });
+
+    postSend(false)
+      .then(async response => {
+        // 409 needConfirm = มีผู้โดยสารที่ไม่มีรถ → โชว์รายการ + เหตุผล ให้ยืนยันก่อนส่ง
+        if (response.status === 409) {
+          const r = await response.json().catch(() => ({}));
+          if (!r.needConfirm) { alert('ส่งไม่สำเร็จ: ' + (r.error || 'กรุณาลองใหม่')); return; }
+          if (!confirm(r.error)) return;
+          response = await postSend(true);
+        }
         if (response.ok) {
           alert('ส่งถึง Hr สำเร็จครับ');
           window.location.reload();
+          return;
         }
+        let msg = 'ส่งไม่สำเร็จ กรุณาลองใหม่';
+        try { const r = await response.json(); if (r && r.error) msg = 'ส่งไม่สำเร็จ: ' + r.error; } catch (e) { /* ignore */ }
+        alert(msg);
       })
       .catch(error => {
         console.error('Error removing bus:', error);
@@ -286,13 +300,23 @@ async function createtable() {
 
         console.log("todeleted ->" + id)
 
-        const response = await fetch('/removebusdriver', {
+        const postRemove = (force) => fetch('/removebusdriver', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify({ id })
+          body: JSON.stringify({ id, force })
         });
+
+        let response = await postRemove(false);
+        // 409 needConfirm = รถคันนี้ยังมีผู้โดยสาร → server อธิบายเหตุผล ให้ผู้ใช้ยืนยันก่อนลบ
+        if (response.status === 409) {
+          const r = await response.json().catch(() => ({}));
+          if (r.needConfirm) {
+            if (!confirm(r.error)) return;
+            response = await postRemove(true);
+          }
+        }
 
         if (response.ok) {
           alert('ลบรถสำเร็จ');

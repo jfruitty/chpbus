@@ -105,6 +105,8 @@ chpbus/
 4. **ส่งให้ HR รีวิว** — `POST /driversendtohr` ([index.js:2377](index.js#L2377)): เลื่อน `driver` → `bustoday`, `seatdriver` → `seattoday` แล้วล้างตาราง proposal + push แจ้งเตือน LINE
 5. **HR ปิดงาน** — `POST /sendmsgtodriver` ([index.js:1122](index.js#L1122)): push manifest ให้คนขับแต่ละคัน + รายละเอียดที่นั่งให้ผู้โดยสารแต่ละคน แล้วคัด `bustoday` → `busfromhr`, `seattoday` → `seatfromhr` (ตัวที่อ่านโชว์/ดาวน์โหลดจริง) แล้ว `chpAppendHistoryFromHr()` **append** snapshot นั้นเข้า `driverhistoryfromhr`/`seathistoryfromhr` (ไม่ลบ — สะสมทุก batch สำหรับหน้า `/runhistory`) ก่อนล้าง `bustoday`/`seattoday`
 
+**กันผู้โดยสาร "ไม่มีรถ" (orphan pax):** ตาราง bus กับ seat แยกกัน — ลบรถ**ไม่**ลบ/ย้ายผู้โดยสารตาม (เคยเกิดจริง 2026-12-23: ลบรถรอบ 08:15 ทั้ง 13 คันแล้วส่ง HR → 38 คนไม่มีรถ ไม่มีใครรู้). ตอนนี้มีคำเตือนแบบ **409 `needConfirm` + ข้อความอธิบาย → client `confirm()` → ส่งซ้ำด้วย `force:true`** (เตือนเฉย ๆ ไม่ล็อก) ที่ 3 จุด: ลบรถที่ยังมีคน (`/removebusdriver`, `/removebustoday` ผ่าน `chpConfirmRemoveBus`), `/driversendtohr` และ `/sendmsgtodriver` (ผ่าน `chpOrphanPax` + `chpOrphanPaxMessage`). match รถ↔คน = สาย+วัน+ขา+เวลา+`bus_number`=`busnumber` (+`service_date` ถ้ามีทั้งคู่) ตาม `CHP_BUS_SEAT_MATCH`
+
 ### การจัดรถ — `chpPack(day, kind, group)`
 
 - `day`: 1=จันทร์ … 7=อาทิตย์ | `kind`: `'before'` (รอบเช้า) / `'after'` (รอบเย็น) | `group`: `'A'` หรือ `'B'`

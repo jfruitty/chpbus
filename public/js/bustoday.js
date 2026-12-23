@@ -131,13 +131,24 @@ document.addEventListener('DOMContentLoaded', async () => {
     sendbutton.disabled = true;
     sendbutton.textContent = '⏳ กำลังส่ง... อย่าปิดหน้านี้';
 
-    fetch('/sendmsgtodriver', {
+    const postSend = (force) => fetch('/sendmsgtodriver', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json'
-      }
-    })
+      },
+      body: JSON.stringify({ force })
+    });
+
+    postSend(false)
       .then(async response => {
+        // 409 needConfirm = มีผู้โดยสารที่ไม่มีรถ → โชว์รายการ + เหตุผล ให้ HR ยืนยันก่อนส่ง
+        if (response.status === 409) {
+          const r = await response.clone().json().catch(() => ({}));
+          if (r.needConfirm) {
+            if (!confirm(r.error)) { resetSendButton(); return; }
+            response = await postSend(true);
+          }
+        }
         if (response.ok) {
           alert('ส่งข้อความถึงผู้ใช้สำเร็จ');
           window.location.reload(); // leave the button disabled until reload
@@ -296,13 +307,23 @@ async function createtable() {
 
         console.log("todeleted ->" + id)
 
-        const response = await fetch('/removebustoday', {
+        const postRemove = (force) => fetch('/removebustoday', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json'
           },
-          body: JSON.stringify({ id })
+          body: JSON.stringify({ id, force })
         });
+
+        let response = await postRemove(false);
+        // 409 needConfirm = รถคันนี้ยังมีผู้โดยสาร → server อธิบายเหตุผล ให้ผู้ใช้ยืนยันก่อนลบ
+        if (response.status === 409) {
+          const r = await response.json().catch(() => ({}));
+          if (r.needConfirm) {
+            if (!confirm(r.error)) return;
+            response = await postRemove(true);
+          }
+        }
 
         if (response.ok) {
           alert('ลบรถสำเร็จ');

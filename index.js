@@ -452,6 +452,46 @@ app.post('/verifyaccesstoken', async (req, res) => {
   }
 });
 
+// --- ผู้โดยสาร "ไม่มีรถ" (orphan pax) ---
+// bus table (driver/bustoday) กับ seat table (seatdriver/seattoday) แยกกัน ลบรถไม่ได้ลบ/ย้ายผู้โดยสาร
+// ถ้าลบรถแล้วลืมย้ายคน ผู้โดยสารจะค้างโดยไม่มีรถรองรับ (เคยเกิดจริง 2026-12-23: ลบรถรอบ 08:15
+// ทั้ง 13 คันแล้วส่ง HR — 38 คนไม่มีรถ และไม่มีใครรู้). ใช้เตือนตอนลบรถ / ส่ง HR / HR ส่งคนขับ
+// match = สาย+วัน+ขา+เวลา+คันที่ (+service_date ถ้ามีทั้งสองฝั่ง; แถวที่เพิ่มมือ service_date อาจว่าง)
+const CHP_BUS_SEAT_MATCH = `
+  btrim(b.route) = btrim(s.route) AND b.day = s.day AND b.bound = s.bound AND b.time = s.time
+  AND b.bus_number = s.busnumber
+  AND (b.service_date IS NULL OR s.service_date IS NULL OR b.service_date = s.service_date)`;
+
+// busTable/seatTable เป็น constant ฮาร์ดโค้ดเท่านั้น (ไม่ใช่ค่าจาก user)
+async function chpOrphanPax(busTable, seatTable) {
+  const { rows } = await pool.query(`
+    SELECT s.day, s.bound, s.time, s.route, s.busnumber, count(*)::int AS pax
+    FROM chp.${seatTable} s
+    WHERE NOT EXISTS (SELECT 1 FROM chp.${busTable} b WHERE ${CHP_BUS_SEAT_MATCH})
+    GROUP BY s.service_date, s.day, s.bound, s.time, s.route, s.busnumber
+    ORDER BY s.service_date NULLS LAST, s.time, s.route, s.busnumber`);
+  return rows;
+}
+
+// จำนวนผู้โดยสารที่นั่งอยู่บนรถคันนี้ (ใช้ก่อนลบรถ) — คืน { bus, pax } หรือ null ถ้าไม่เจอรถ
+async function chpPaxOnBus(busTable, seatTable, id) {
+  const { rows } = await pool.query(`
+    SELECT b.route, b.day, b.bound, b.time, b.bus_number,
+           (SELECT count(*)::int FROM chp.${seatTable} s WHERE ${CHP_BUS_SEAT_MATCH}) AS pax
+    FROM chp.${busTable} b WHERE b.id = $1`, [id]);
+  return rows[0] || null;
+}
+
+function chpOrphanPaxMessage(rows, footer) {
+  const total = rows.reduce((n, r) => n + r.pax, 0);
+  const lines = rows.slice(0, 15).map(r =>
+    `• ${r.day} ${r.time} ${r.bound} — ${r.route} คันที่ ${r.busnumber == null ? '-' : r.busnumber} : ${r.pax} คน`);
+  if (rows.length > 15) lines.push(`• ...และอีก ${rows.length - 15} รายการ`);
+  return `⚠️ มีผู้โดยสาร ${total} คนที่ยังไม่มีรถรองรับ\n` +
+    '(มักเกิดจากลบรถไปแล้ว แต่ไม่ได้ย้ายผู้โดยสารของคันนั้นไปรถคันอื่น)\n\n' +
+    lines.join('\n') + (footer ? `\n\n${footer}` : '');
+}
+
 // --- chp.* pipeline transfer helpers (used by /weekly, /driversendtohr) ---
 
 async function chpTransferThisweekToLastweek() {
@@ -883,10 +923,28 @@ app.post('/editbusdriver', requireRole('admin', 'driver'), async (req, res) => {
   }
 });
 
+// ลบรถที่ยังมีผู้โดยสาร → ตอบ 409 + needConfirm ให้ client ถามยืนยันก่อน (ส่ง force:true มาซ้ำ = ลบเลย)
+async function chpConfirmRemoveBus(busTable, seatTable, req, res) {
+  if (req.body.force) return false;
+  const info = await chpPaxOnBus(busTable, seatTable, req.body.id);
+  if (!info || info.pax === 0) return false;
+  res.status(409).json({
+    needConfirm: true,
+    pax: info.pax,
+    error: `⚠️ รถคันนี้ (${info.route} คันที่ ${info.bus_number} · ${info.day} ${info.time} ${info.bound}) ` +
+      `ยังมีผู้โดยสาร ${info.pax} คน\n\n` +
+      'ถ้าลบรถ ผู้โดยสารจะไม่ถูกลบตาม และจะไม่มีรถรองรับ\n' +
+      'ควรย้ายผู้โดยสารไปรถคันอื่นก่อน (แก้ สายรถ/คันที่ ในหน้าผู้โดยสาร)\n\n' +
+      'ยืนยันจะลบรถคันนี้เลยหรือไม่?'
+  });
+  return true;
+}
+
 app.post('/removebusdriver', requireRole('admin', 'driver'), async (req, res) => {
   const { id } = req.body;
   if (!id) return res.status(400).json({ error: 'No id provided' });
   try {
+    if (await chpConfirmRemoveBus('driver', 'seatdriver', req, res)) return;
     const result = await pool.query('DELETE FROM chp.driver WHERE id = $1', [id]);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Bus not found' });
     return res.status(200).json({ message: 'Bus removed successfully' });
@@ -1117,6 +1175,7 @@ app.post('/removebustoday', requireRole('admin'), async (req, res) => {
   const { id } = req.body;
   if (!id) return res.status(400).json({ error: 'No id provided' });
   try {
+    if (await chpConfirmRemoveBus('bustoday', 'seattoday', req, res)) return;
     const result = await pool.query('DELETE FROM chp.bustoday WHERE id = $1', [id]);
     if (result.rowCount === 0) return res.status(404).json({ error: 'Bus not found' });
     return res.status(200).json({ message: 'Bus removed successfully' });
@@ -1424,6 +1483,20 @@ app.post('/sendmsgtodriver', requireRole('admin'), async (req, res) => {
     // without touching the from-hr tables.
     if (bustoday.length === 0 && seattoday.length === 0) {
       return res.status(409).json({ error: 'ไม่มีข้อมูลให้ส่ง (อาจส่งไปแล้ว) — ตารางรถ/ที่นั่งวันนี้ว่างอยู่' });
+    }
+
+    // ผู้โดยสารที่ไม่มีรถ → คนขับจะไม่ได้รับงานรอบนั้น แต่ผู้โดยสารยังได้ข้อความที่นั่ง — เตือนก่อน
+    if (!(req.body && req.body.force)) {
+      const orphans = await chpOrphanPax('bustoday', 'seattoday');
+      if (orphans.length) {
+        return res.status(409).json({
+          needConfirm: true,
+          error: chpOrphanPaxMessage(orphans,
+            'ถ้าส่งตอนนี้: ผู้โดยสารกลุ่มนี้จะได้ข้อความแจ้งที่นั่ง แต่ไม่มีคนขับรับงาน\n' +
+            'แนะนำ: กด "ยกเลิก" แล้วเพิ่มรถ หรือย้ายผู้โดยสารเข้ารถคันที่มีอยู่ก่อน\n\n' +
+            'ยืนยันจะส่งเลยหรือไม่?')
+        });
+      }
     }
 
     const dayTH = { monday: 'จันทร์', tuesday: 'อังคาร', wednesday: 'พุธ', thursday: 'พฤหัสบดี', friday: 'ศุกร์', saturday: 'เสาร์', sunday: 'อาทิตย์' };
@@ -2424,6 +2497,18 @@ app.get('/tranfernextweekforhr', async (req, res) => {
 // chp.seatdriver → chp.seattoday, then ping the admin LINE recipients.
 app.post('/driversendtohr', async (req, res) => {
   try {
+    // เตือนก่อนส่ง ถ้ามีผู้โดยสารที่ไม่มีรถ (เช่น ลบรถแล้วไม่ได้ย้ายคน) — กดยืนยัน (force) แล้วส่งได้
+    if (!(req.body && req.body.force)) {
+      const orphans = await chpOrphanPax('driver', 'seatdriver');
+      if (orphans.length) {
+        return res.status(409).json({
+          needConfirm: true,
+          error: chpOrphanPaxMessage(orphans,
+            'แนะนำ: กด "ยกเลิก" แล้วเพิ่มรถ หรือย้ายผู้โดยสารเข้ารถคันที่มีอยู่ก่อนส่ง HR\n\n' +
+            'ยืนยันจะส่งให้ HR ทั้งอย่างนี้หรือไม่?')
+        });
+      }
+    }
     await chpTransferDriverToBustoday();
     await chpTransferSeatdriverToSeattoday();
     await pool.query('DELETE FROM chp.driver');
